@@ -50,6 +50,83 @@ build_bar() {
     printf "${bar_color}${filled_str}${dim}${empty_str}${reset}"
 }
 
+display_tz=""
+
+# resolve_tz <spec> <var>: validates an IANA zone or UTC offset into a TZ
+# value without spawning a process; sets <var> to "" if empty or invalid
+# (caller then keeps the system/environment TZ).
+resolve_tz() {
+    local _tz_in=$1 _tz_dir="${TZDIR:-/usr/share/zoneinfo}" _tz_magic=""
+    printf -v "$2" '%s' ""
+    [ -n "$_tz_in" ] || return 0
+    case "$_tz_in" in
+        Z|z)
+            printf -v "$2" '%s' "UTC0"
+            return 0
+            ;;
+    esac
+    case "$_tz_in" in
+        /*|.*|*..*|*[!A-Za-z0-9_/+.-]*) ;;
+        *)
+            if [ -f "$_tz_dir/$_tz_in" ]; then
+                IFS= read -r -n 4 _tz_magic < "$_tz_dir/$_tz_in" 2>/dev/null
+                if [ "$_tz_magic" = "TZif" ]; then
+                    printf -v "$2" '%s' "$_tz_in"
+                    return 0
+                fi
+            fi
+            ;;
+    esac
+    case "$_tz_in" in
+        UTC) printf -v "$2" '%s' "UTC0"; return 0 ;;
+        GMT) printf -v "$2" '%s' "GMT0"; return 0 ;;
+    esac
+    local _tz_s=$_tz_in _tz_sign _tz_rest _tz_h _tz_m="00" _tz_inv _tz_hh _tz_mm
+    case "$_tz_s" in
+        UTC+*|UTC-*|GMT+*|GMT-*) _tz_s=${_tz_s#???} ;;
+    esac
+    case "$_tz_s" in
+        +*) _tz_sign="+"; _tz_inv="-"; _tz_rest=${_tz_s#+} ;;
+        -*) _tz_sign="-"; _tz_inv="+"; _tz_rest=${_tz_s#-} ;;
+        *) return 0 ;;
+    esac
+    case "$_tz_rest" in
+        [0-9]|[0-9][0-9])
+            _tz_h=$_tz_rest
+            ;;
+        [0-9]:[0-9][0-9]|[0-9][0-9]:[0-9][0-9])
+            _tz_h=${_tz_rest%%:*}
+            _tz_m=${_tz_rest#*:}
+            ;;
+        [0-9][0-9][0-9][0-9])
+            _tz_h=${_tz_rest%??}
+            _tz_m=${_tz_rest#??}
+            ;;
+        *) return 0 ;;
+    esac
+    _tz_h=$(( 10#$_tz_h ))
+    _tz_m=$(( 10#$_tz_m ))
+    if [ "$_tz_h" -gt 14 ] || [ "$_tz_m" -gt 59 ]; then return 0; fi
+    if [ "$_tz_h" -eq 14 ] && [ "$_tz_m" -gt 0 ]; then return 0; fi
+    printf -v _tz_hh '%02d' "$_tz_h"
+    printf -v _tz_mm '%02d' "$_tz_m"
+    if [ "$_tz_h" -eq 0 ] && [ "$_tz_m" -eq 0 ]; then
+        printf -v "$2" '%s' "<+00>0"
+    elif [ "$_tz_m" -eq 0 ]; then
+        printf -v "$2" '%s' "<${_tz_sign}${_tz_hh}>${_tz_inv}${_tz_h}"
+    else
+        printf -v "$2" '%s' "<${_tz_sign}${_tz_hh}${_tz_mm}>${_tz_inv}${_tz_h}:${_tz_mm}"
+    fi
+}
+
+run_date() {
+    if [ -n "$display_tz" ]; then
+        TZ="$display_tz" date "$@"
+    else
+        date "$@"
+    fi
+}
+
 format_epoch_time() {
     local epoch=$1
     local style=$2
@@ -58,18 +135,18 @@ format_epoch_time() {
     local result=""
     case "$style" in
         time)
-            result=$(date -j -r "$epoch" +"%H:%M" 2>/dev/null)
-            [ -z "$result" ] && result=$(date -d "@$epoch" +"%H:%M" 2>/dev/null)
+            result=$(run_date -j -r "$epoch" +"%H:%M" 2>/dev/null)
+            [ -z "$result" ] && result=$(run_date -d "@$epoch" +"%H:%M" 2>/dev/null)
             result=$(echo "$result" | sed 's/^ //; s/\.//g' | tr '[:upper:]' '[:lower:]')
             ;;
         datetime)
-            result=$(date -j -r "$epoch" +"%b %-d, %H:%M" 2>/dev/null)
-            [ -z "$result" ] && result=$(date -d "@$epoch" +"%b %-d, %H:%M" 2>/dev/null)
+            result=$(run_date -j -r "$epoch" +"%b %-d, %H:%M" 2>/dev/null)
+            [ -z "$result" ] && result=$(run_date -d "@$epoch" +"%b %-d, %H:%M" 2>/dev/null)
             result=$(echo "$result" | sed 's/  / /g; s/^ //; s/\.//g' | tr '[:upper:]' '[:lower:]')
             ;;
         *)
-            result=$(date -j -r "$epoch" +"%b %-d" 2>/dev/null)
-            [ -z "$result" ] && result=$(date -d "@$epoch" +"%b %-d" 2>/dev/null)
+            result=$(run_date -j -r "$epoch" +"%b %-d" 2>/dev/null)
+            [ -z "$result" ] && result=$(run_date -d "@$epoch" +"%b %-d" 2>/dev/null)
             result=$(echo "$result" | tr '[:upper:]' '[:lower:]')
             ;;
     esac
@@ -257,12 +334,15 @@ if [ -f "$skills_config" ]; then
     {
         read -r cfg_skills
         read -r cfg_limit
+        read -r cfg_timezone
     } < <(jq -r '
-        (((.skills // false) == true) or ((.blocks // []) | index("skills") != null) | tostring),
-        (.skills_limit // 3 | if type == "number" and . >= 1 and . <= 10 then floor else 3 end)
+        (try ((((.skills // false) == true) or ((.blocks // []) | index("skills") != null)) | tostring) catch "false"),
+        (try (.skills_limit // 3 | if type == "number" and . >= 1 and . <= 10 then floor else 3 end) catch 3),
+        (try (if (.timezone | type) == "string" then (.timezone | split("\n") | join(" ")) else "" end) catch "")
     ' "$skills_config" 2>/dev/null)
     [ "$cfg_skills" = "true" ] && skills_enabled=true
     case "$cfg_limit" in ''|*[!0-9]*) : ;; *) skills_limit=$cfg_limit ;; esac
+    resolve_tz "$cfg_timezone" display_tz
 fi
 
 skills_seen=""
@@ -439,7 +519,7 @@ cache_max_age=60
 
 usage_data=""
 extra_enabled="false"
-now=$(date +%s)
+read -r now now_clock now_zone <<< "$(run_date +'%s %H:%M %Z')"
 needs_refresh=true
 
 if [ -f "$cache_file" ]; then
@@ -562,6 +642,7 @@ if [ -n "$five_hour_pct" ]; then
 
     rate_lines+="${white}current${reset} ${five_hour_bar} ${five_hour_pct_color}${five_hour_pct_fmt}%${reset}"
     [ -n "$five_hour_reset" ] && rate_lines+=" ${dim}⟳${reset} ${white}${five_hour_reset}${reset}"
+    [ -n "$now_clock" ] && rate_lines+=" ${dim}· ◷${reset} ${white}${now_clock}${reset} ${dim}${now_zone}${reset}"
 fi
 
 if [ -n "$seven_day_pct" ]; then
@@ -582,9 +663,9 @@ if [ "$extra_enabled" = "true" ] && [ -n "$usage_data" ]; then
     extra_bar=$(build_bar "$extra_pct" "$bar_width")
     extra_pct_color=$(color_for_pct "$extra_pct")
 
-    extra_reset=$(date -v+1m -v1d +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+    extra_reset=$(run_date -v+1m -v1d +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
     if [ -z "$extra_reset" ]; then
-        extra_reset=$(date -d "$(date +%Y-%m-01) +1 month" +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+        extra_reset=$(run_date -d "$(run_date +%Y-%m-01) +1 month" +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
     fi
 
     [ -n "$rate_lines" ] && rate_lines+="\n"

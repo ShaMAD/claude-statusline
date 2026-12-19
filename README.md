@@ -49,6 +49,23 @@ in the order it first invoked them, not skills available to it. Invocations
 inside a subagent are not counted. Only the bytes appended since the last
 render are read, so the block costs the same however long the session runs.
 
+## Timezone
+
+The `current` line displays the current time and zone after the reset time
+(`· ◷ 14:01 MSK`). To display the current time and all reset times (`current`,
+`weekly`, `extra`) in a specific timezone instead of the system timezone, set
+`timezone` in `~/.claude/statusline.json`:
+
+```json
+{
+  "timezone": "Europe/Moscow"
+}
+```
+
+Both IANA timezone names (such as `Europe/Moscow`, `America/New_York`, `UTC`)
+and UTC offsets (`+03`, `+03:00`, `UTC+3`, `+05:30`, `-05:00`) are accepted. If
+omitted or invalid, the system timezone is used.
+
 ## Requirements
 
 - [jq](https://jqlang.github.io/jq/) — for parsing JSON
