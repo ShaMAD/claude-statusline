@@ -520,6 +520,12 @@ cache_max_age=60
 usage_data=""
 extra_enabled="false"
 read -r now now_clock now_zone <<< "$(run_date +'%s %H:%M %Z')"
+if [ -n "$display_tz" ] && [ -n "$now_zone" ]; then
+    read -r sys_zone <<< "$(date +'%Z')"
+    if [ -n "$sys_zone" ] && [ "$sys_zone" != "$now_zone" ]; then
+        now_zone="${now_zone} (${sys_zone})"
+    fi
+fi
 needs_refresh=true
 
 if [ -f "$cache_file" ]; then

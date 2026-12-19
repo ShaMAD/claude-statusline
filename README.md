@@ -63,8 +63,10 @@ The `current` line displays the current time and zone after the reset time
 ```
 
 Both IANA timezone names (such as `Europe/Moscow`, `America/New_York`, `UTC`)
-and UTC offsets (`+03`, `+03:00`, `UTC+3`, `+05:30`, `-05:00`) are accepted. If
-omitted or invalid, the system timezone is used.
+and UTC offsets (`+03`, `+03:00`, `UTC+3`, `+05:30`, `-05:00`) are accepted. When
+the configured timezone differs from the system timezone, the system timezone
+is shown in parentheses (for example `· ◷ 14:01 +03 (+05)`). If omitted or
+invalid, the system timezone is used.
 
 ## Requirements
 
