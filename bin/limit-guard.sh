@@ -8,6 +8,13 @@
 # max_age, or a window whose reset has already passed, never blocks: stale
 # data must not lock the session out.
 #
+# Forecast: the rise of a window's usage over the last 5 minutes (from the
+# lowest reading then, at most 15 points) is added to the usage, as one
+# request can carry it past the limit: the server charges a request only after
+# it ends, and no hook runs before one. Once the usage stops rising the margin
+# is gone within 5 minutes and calls pass again, before the reset.
+# "limit_adaptive": false in ~/.claude/statusline.json turns the forecast off.
+#
 # Thresholds: "limit_5h" and "limit_week" in ~/.claude/statusline.json
 # (95 and 99 by default); set them with /limits.
 # Off: "limit_guard": false in ~/.claude/statusline.json (on by default),
@@ -22,6 +29,7 @@ cache="/tmp/claude/statusline-usage-cache.json"
 max_age=600
 five_limit=95
 seven_limit=99
+adaptive=true
 
 input=$(cat)
 [ -f /tmp/claude/limit-guard-off ] && exit 0
@@ -32,12 +40,15 @@ if [ -f "$config" ]; then
         read -r cfg_guard
         read -r cfg_five
         read -r cfg_seven
+        read -r cfg_adaptive
     } < <(jq -r '
         (if .limit_guard == false then "off" else "on" end),
         (.limit_5h // "" | if type == "number" and . >= 1 and . <= 100 then floor else "" end),
-        (.limit_week // "" | if type == "number" and . >= 1 and . <= 100 then floor else "" end)
+        (.limit_week // "" | if type == "number" and . >= 1 and . <= 100 then floor else "" end),
+        (.limit_adaptive != false)
     ' "$config" 2>/dev/null)
     [ "$cfg_guard" = "off" ] && exit 0
+    [ "$cfg_adaptive" = "false" ] && adaptive=false
     case "$cfg_five" in ''|*[!0-9]*) : ;; *) five_limit=$cfg_five ;; esac
     case "$cfg_seven" in ''|*[!0-9]*) : ;; *) seven_limit=$cfg_seven ;; esac
 fi
@@ -54,6 +65,7 @@ esac
 # is refreshed only on renders, so the reading can be about 90s old; asked
 # here, it is at most a minute old. The same lock and 429 backoff apply, so
 # the endpoint still sees at most one request a minute.
+usage_low_five=""; usage_low_seven=""
 [ -f "$HOME/.claude/usage-refresh.sh" ] && . "$HOME/.claude/usage-refresh.sh" >/dev/null 2>&1
 [ -f "$cache" ] || exit 0
 
@@ -62,22 +74,35 @@ mtime=$(stat -c %Y "$cache" 2>/dev/null || stat -f %m "$cache" 2>/dev/null)
 case "$mtime" in ''|*[!0-9]*) exit 0 ;; esac
 [ $(( now - mtime )) -gt "$max_age" ] && exit 0
 
-# One line per window over its limit: "<name> <pct> <reset epoch>".
-over=$(jq -r --argjson now "$now" --argjson f "$five_limit" --argjson s "$seven_limit" '
+# One line per window over its limit, with its rise:
+# "<name> <pct> <reset epoch> <rise> <limit>". The rise is 0 when the usage
+# alone is over.
+over=$(jq -r --argjson now "$now" --argjson f "$five_limit" --argjson s "$seven_limit" \
+    --argjson adaptive "$adaptive" --arg fl "$usage_low_five" --arg sl "$usage_low_seven" '
+    def rise($low): if $adaptive and $low != "" then [0, (. - ($low | tonumber) | round), 15] | sort | .[1] else 0 end;
     def epoch: sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601;
-    [["5h", .five_hour, $f], ["weekly", .seven_day, $s]][]
+    [["5h", .five_hour, $f, $fl], ["weekly", .seven_day, $s, $sl]][]
     | select((.[1] | type) == "object" and (.[1].resets_at | type) == "string")
     | (.[1].resets_at | epoch) as $r
-    | select($r > $now and (.[1].utilization // 0) >= .[2])
-    | "\(.[0]) \(.[1].utilization | round) \($r)"
+    | (.[1].utilization // 0) as $p
+    | .[2] as $limit
+    | .[3] as $low
+    | ($p | rise($low)) as $rise
+    | select($r > $now and $p + $rise >= $limit)
+    | "\(.[0]) \($p | round) \($r) \(if $p >= $limit then 0 else $rise end) \($limit)"
 ' "$cache" 2>/dev/null)
 [ -n "$over" ] || exit 0
 
 # Resume after the latest reset among the exceeded windows.
-latest=0; summary=""
-while read -r name pct reset; do
+latest=0; summary=""; forecast_only=true
+while read -r name pct reset rise limit; do
     [ "$reset" -gt "$latest" ] && latest=$reset
-    summary+="${summary:+, }$name ${pct}% (reset $(date -d "@$reset" '+%d.%m %H:%M'))"
+    if [ "$rise" -gt 0 ]; then
+        summary+="${summary:+, }$name ${pct}% +${rise}% in 5 min (limit ${limit}%, reset $(date -d "@$reset" '+%d.%m %H:%M'))"
+    else
+        forecast_only=false
+        summary+="${summary:+, }$name ${pct}% (reset $(date -d "@$reset" '+%d.%m %H:%M'))"
+    fi
 done <<< "$over"
 # At least a minute after the reset, rounded up to a whole minute: cron has
 # minute resolution, and rounding down can land on the reset itself. A
@@ -92,6 +117,8 @@ cron_expr=$(date -d "@$resume" '+%-M %-H %-d %-m *')
 reason="USAGE LIMIT GUARD: $summary. Stop all work now.
 - If you are a subagent: do nothing else, end immediately and report that you stopped on the usage limit guard.
 - If you are the main session: stop running agents (TaskStop), then call CronCreate with cron \"$cron_expr\" (local time $resume_hm, one minute after the reset) and a prompt that resumes the interrupted task from where it stopped. Then tell the user, in Russian, that work is paused until $resume_hm and why. Make no other tool calls."
+$forecast_only && reason+="
+The limit itself is not reached yet: the usage is rising fast, and the next request could pass it. Once it has not risen for about 5 minutes, calls pass again. Schedule the resume for $resume_hm all the same and do not wait or retry; if the user writes before that, small requests may go through."
 
 # One line per guarded call, to see afterwards which sessions and agents ran
 # into the guard and when: local time, mode, levels, session, agent, cwd, tool.
@@ -150,6 +177,7 @@ marker="$marker_dir/${session:-unknown}-$(( (latest + 150) / 300 * 300 ))"
 if [ -z "$is_sub" ] && [ ! -f "$marker" ]; then
     : > "$marker"
     notice="Лимит использования: $summary. Работа остановлена до $resume_hm. Можете попробовать продолжить сейчас через /low-priority (доступен не всем аккаунтам)."
+    $forecast_only && notice+=" Сам порог ещё не достигнут, расход быстро растёт: минут через 5 без роста небольшие запросы снова пройдут."
 fi
 
 log_guard "deny"

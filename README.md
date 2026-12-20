@@ -46,6 +46,13 @@ The guard reads the same usage cache and refreshes it itself when it is more
 than a minute old, so its reading is never older than that. A reading that is
 over ten minutes old, or whose window has already reset, never blocks.
 
+The server charges a request only after it ends, so one large request can pass
+the limit. The guard therefore adds the rise of the usage over the last five
+minutes, at most 15 points, to the usage and stops when the sum reaches the
+threshold. Once the usage stops rising the margin is gone within five minutes
+and small requests pass again, before the reset. `"limit_adaptive": false` in
+`~/.claude/statusline.json` turns this off.
+
 `/limits` shows the settings and the current usage, and changes them:
 
 ```

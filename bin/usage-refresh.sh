@@ -2,9 +2,9 @@
 # Shared by the status line and the usage-limit guard hook: brings the usage
 # cache up to date and leaves the reading in $usage_data.
 #
-# Sourced, not run: it sets usage_data, extra_enabled, now and the u_*
-# variables of parse_usage_data in the caller. Both callers see the same
-# cache, lock and 429 backoff, so the endpoint is asked at most once a
+# Sourced, not run: it sets usage_data, extra_enabled, now, usage_low_five,
+# usage_low_seven and the u_* variables of parse_usage_data in the caller.
+# Both callers see the same cache, lock and 429 backoff, so the endpoint is asked at most once a
 # minute however many sessions, renders and tool calls there are.
 
 # Same one-pass reasoning as the stdin read, for the usage API payload.
@@ -81,6 +81,32 @@ log_usage_trend() {
         { head -n 1 "$usage_trend_log"; tail -n 43200 "$usage_trend_log"; } > "$usage_trend_log.$$" 2>/dev/null \
             && mv -f "$usage_trend_log.$$" "$usage_trend_log"
     fi
+}
+
+# The readings of the last 5 minutes, "<epoch> <5h %> <weekly %>" a line, one
+# per successful refresh. The server charges a request only after it ends and
+# no hook runs before one, so a single request can carry a window past its
+# limit. The guard therefore adds the recent rise of the usage, counted from
+# the lowest of these readings, to the usage itself.
+usage_history_file="/tmp/claude/statusline-usage-history"
+usage_rise_window=300
+
+# usage_lows: the lowest reading of each window into usage_low_five and
+# usage_low_seven, empty when there is none, and the lines into usage_recent.
+# Broken lines and those of a clock that was set back are left out.
+usage_lows() {
+    local t five seven
+    usage_low_five=""; usage_low_seven=""; usage_recent=""
+    { [ -f "$usage_history_file" ] && [ ! -L "$usage_history_file" ]; } || return 0
+    while read -r t five seven; do
+        case "$t" in ''|*[!0-9]*|0?*|????????????*) continue ;; esac
+        case "$five" in ''|*[!0-9]*|0?*|?????*) continue ;; esac
+        case "$seven" in ''|*[!0-9]*|0?*|?????*) continue ;; esac
+        { [ "$t" -ge $(( now - usage_rise_window )) ] && [ "$t" -le "$now" ]; } || continue
+        usage_recent+="$t $five $seven"$'\n'
+        { [ -z "$usage_low_five" ] || [ "$five" -lt "$usage_low_five" ]; } && usage_low_five=$five
+        { [ -z "$usage_low_seven" ] || [ "$seven" -lt "$usage_low_seven" ]; } && usage_low_seven=$seven
+    done < "$usage_history_file"
 }
 
 usage_data=""
@@ -187,6 +213,10 @@ if $needs_refresh; then
             mkdir -p /tmp/claude 2>/dev/null
             printf '%s\n' "$response" > "$cache_file.$$" 2>/dev/null \
                 && mv -f "$cache_file.$$" "$cache_file" 2>/dev/null
+            # The lock is held, so no other session writes it now.
+            usage_lows
+            printf '%s' "$usage_recent$now $u_five_pct $u_seven_pct"$'\n' > "$usage_history_file.$$" 2>/dev/null \
+                && mv -f "$usage_history_file.$$" "$usage_history_file" 2>/dev/null
         elif [ -f "$cache_file" ]; then
             # A failed request is not retried on every render: each attempt
             # can hold the render for the whole --max-time. Marking the old
@@ -201,4 +231,5 @@ if $needs_refresh; then
     rmdir "$refresh_lock" 2>/dev/null
     trap - EXIT
 fi
+usage_lows
 
